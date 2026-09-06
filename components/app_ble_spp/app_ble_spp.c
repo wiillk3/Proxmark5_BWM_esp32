@@ -9,9 +9,11 @@
 
 #include "esp_log.h"
 #include "freertos/FreeRTOS.h"
+#include "freertos/semphr.h"
 #include "nimble/nimble_port.h"
 #include "nimble/nimble_port_freertos.h"
 #include "host/ble_hs.h"
+#include "host/ble_hs_hci.h"
 #include "host/ble_att.h"
 #include "host/util/util.h"
 #include "host/ble_store.h"
@@ -30,6 +32,20 @@
 
 #define NOTIFY_NOMEM_RETRY_MAX          250  // max retries when mbuf is insufficient during notify write
 #define NOTIFY_FAIL_RETRY_MAX           250  // max retries when send fails during notify write
+// Cap queued SPP notifications so we don't exhaust NimBLE mbufs. Credits return
+// from BLE_GAP_EVENT_NOTIFY_TX. 4 fills a short 2M+DLE event without blowing
+// the C2 ACL pool.
+#define NOTIFY_INFLIGHT_MAX             4
+#define NOTIFY_CREDIT_WAIT_MS           30   // ~two 15 ms connection events
+#define NOTIFY_RETRY_DELAY_MS           10   // one event, not the old 100 ms stall
+// Connection interval units are 1.25 ms. 6–12 = 7.5–15 ms; centrals that refuse
+// 7.5 ms still usually settle near 15 ms. Supervision timeout is N*10 ms.
+#define BLE_CONN_ITVL_MIN               6
+#define BLE_CONN_ITVL_MAX               12
+#define BLE_CONN_LATENCY                0
+#define BLE_CONN_SUP_TIMEOUT            400
+#define BLE_DLE_TX_OCTETS               251
+#define BLE_DLE_TX_TIME                 2120
 #define DEFAULT_BONDING_KEY             123456U // default 6-digit pairing passkey, avoids phones misinterpreting leading-zero passkeys as a short PIN
 #define DEFAULT_BAS_VALUE               0xFFU // 0~100 represents battery level; 255 means unknown battery level
 #define NAMESPACE_BLE_SPP               "app_ble"
@@ -82,6 +98,8 @@ typedef struct {
     // Upper limit for notify retry counts
     uint16_t notify_nomem_retry_max;
     uint16_t notify_fail_retry_max;
+    // Counting semaphore of free SPP notify slots (NOTIFY_INFLIGHT_MAX).
+    SemaphoreHandle_t notify_credits;
     // TX power level
     uint8_t tx_power_level_for_advertising;
     uint8_t tx_power_level_for_connection;
@@ -416,6 +434,11 @@ static app_ble_ctx_t *app_ble_ctx_create(void) {
     memcpy(ctx->device_name, CONFIG_DEVICE_IDENTIFIER, sizeof(CONFIG_DEVICE_IDENTIFIER));
     ctx->tx_power_level_for_advertising = from_sdkconfig_get_default_tx_power_level();
     ctx->tx_power_level_for_connection = from_sdkconfig_get_default_tx_power_level();
+    ctx->notify_credits = xSemaphoreCreateCounting(NOTIFY_INFLIGHT_MAX, NOTIFY_INFLIGHT_MAX);
+    if (ctx->notify_credits == NULL) {
+        free(ctx);
+        return NULL;
+    }
 
     return ctx;
 }
@@ -454,6 +477,54 @@ static void ble_spp_server_print_conn_desc(struct ble_gap_conn_desc *desc) {
              desc->sec_state.authenticated,
              desc->sec_state.bonded);
     ESP_LOGI(TAG, "--------------------------------");
+}
+
+static void notify_credits_reset(void) {
+    if (s_ctx == NULL || s_ctx->notify_credits == NULL) {
+        return;
+    }
+    UBaseType_t have = uxSemaphoreGetCount(s_ctx->notify_credits);
+    while (have < NOTIFY_INFLIGHT_MAX) {
+        xSemaphoreGive(s_ctx->notify_credits);
+        have++;
+    }
+}
+
+static bool notify_credit_take(void) {
+    if (s_ctx == NULL || s_ctx->notify_credits == NULL) {
+        return true;
+    }
+    return xSemaphoreTake(s_ctx->notify_credits, pdMS_TO_TICKS(NOTIFY_CREDIT_WAIT_MS)) == pdTRUE;
+}
+
+static void notify_credit_give(void) {
+    if (s_ctx == NULL || s_ctx->notify_credits == NULL) {
+        return;
+    }
+    xSemaphoreGive(s_ctx->notify_credits);
+}
+
+// Request DLE + a short connection interval. PHY/MTU are requested by the
+// CONNECT handler before this. The central may counter the interval; CONN_UPDATE
+// logs whatever actually landed.
+static void ble_tune_link(uint16_t conn_handle) {
+    int rc = ble_hs_hci_util_set_data_len(conn_handle, BLE_DLE_TX_OCTETS, BLE_DLE_TX_TIME);
+    if (rc != 0) {
+        ESP_LOGW(TAG, "Set DLE failed: rc=%d", rc);
+    }
+
+    struct ble_gap_upd_params params = {
+        .itvl_min = BLE_CONN_ITVL_MIN,
+        .itvl_max = BLE_CONN_ITVL_MAX,
+        .latency = BLE_CONN_LATENCY,
+        .supervision_timeout = BLE_CONN_SUP_TIMEOUT,
+        .min_ce_len = 0,
+        .max_ce_len = 0,
+    };
+    rc = ble_gap_update_params(conn_handle, &params);
+    if (rc != 0) {
+        ESP_LOGW(TAG, "Conn param update failed: rc=%d", rc);
+    }
 }
 
 /**
@@ -788,6 +859,7 @@ static int ble_spp_server_gap_event(struct ble_gap_event *event, void *arg) {
             s_ctx->conn_handle = event->connect.conn_handle;
             s_ctx->data_notify_enabled = false;
             s_ctx->battery_notify_enabled = false;
+            notify_credits_reset();
 
             // Set the connection TX power level
             err = esp_ble_tx_power_set_enhanced(ESP_BLE_ENHANCED_PWR_TYPE_CONN, 
@@ -815,6 +887,9 @@ static int ble_spp_server_gap_event(struct ble_gap_event *event, void *arg) {
             if (rc != 0) {
                 ESP_LOGW(TAG, "Set 2M PHY failed: rc=%d", rc);
             }
+
+            // DLE + short interval. Central may counter; CONN_UPDATE logs the result.
+            ble_tune_link(event->connect.conn_handle);
         } else {
             s_ctx->conn_handle = BLE_HS_CONN_HANDLE_NONE;
             s_ctx->data_notify_enabled = false;
@@ -829,6 +904,7 @@ static int ble_spp_server_gap_event(struct ble_gap_event *event, void *arg) {
         s_ctx->conn_handle = BLE_HS_CONN_HANDLE_NONE;
         s_ctx->data_notify_enabled = false;
         s_ctx->battery_notify_enabled = false;
+        notify_credits_reset();
         ble_spp_server_advertise();
         return 0;
 
@@ -936,8 +1012,15 @@ static int ble_spp_server_gap_event(struct ble_gap_event *event, void *arg) {
                  event->subscribe.cur_notify);
         return 0;
 
+    case BLE_GAP_EVENT_NOTIFY_TX:
+        // Only SPP notifies take credits. Battery notifies are rare and uncounted.
+        if (event->notify_tx.attr_handle == s_ctx->spp_chr_val_handle) {
+            notify_credit_give();
+        }
+        return 0;
+
     default:
-        ESP_LOGI(TAG, "unhandled GAP event: %d", event->type);
+        ESP_LOGD(TAG, "unhandled GAP event: %d", event->type);
         return 0;
     }
 }
@@ -1009,6 +1092,9 @@ esp_err_t app_ble_init(void) {
 
     esp_err_t err = app_ble_load_persisted_params(s_ctx);
     if (err != ESP_OK) {
+        if (s_ctx->notify_credits != NULL) {
+            vSemaphoreDelete(s_ctx->notify_credits);
+        }
         free(s_ctx);
         s_ctx = NULL;
         return err;
@@ -1114,6 +1200,7 @@ esp_err_t app_ble_stop(void) {
         s_ctx->conn_handle = BLE_HS_CONN_HANDLE_NONE;
         s_ctx->data_notify_enabled = false;
         s_ctx->battery_notify_enabled = false;
+        notify_credits_reset();
     }
 
     esp_err_t err = nimble_port_stop();
@@ -1176,6 +1263,10 @@ esp_err_t app_ble_deinit(void) {
         }
     }
 
+    if (s_ctx->notify_credits != NULL) {
+        vSemaphoreDelete(s_ctx->notify_credits);
+        s_ctx->notify_credits = NULL;
+    }
     free(s_ctx);
     s_ctx = NULL;
     return ESP_OK;
@@ -1194,40 +1285,45 @@ esp_err_t notify_at_retry(const void *buf, uint16_t len) {
     if (conn_handle == BLE_HS_CONN_HANDLE_NONE) {
         return ESP_ERR_INVALID_STATE;
     }
-    // Retry loop: keep trying until send succeeds or retry counts exceed the threshold
     int nomem_fail_count = 0;
     int notify_fail_count = 0;
     while (1) {
-        // Allocate an os_mbuf for the data chunk. NULL means the BLE stack is out of memory;
-        // wait and retry. On success, call the underlying send API.
+        const bool got_credit = notify_credit_take();
+
         struct os_mbuf *txom = ble_hs_mbuf_from_flat(buf, len);
         if (txom == NULL) {
+            if (got_credit) {
+                notify_credit_give();
+            }
             if (++nomem_fail_count > s_ctx->notify_nomem_retry_max) {
                 ESP_LOGW(TAG, "Failed to allocate memory(ble_hs_mbuf_from_flat) for BLE notification after %d retries, data will be dropped", nomem_fail_count);
                 return ESP_ERR_NO_MEM;
             }
-            vTaskDelay(pdMS_TO_TICKS(100)); // back off before retrying to avoid hammering the allocator
+            vTaskDelay(pdMS_TO_TICKS(NOTIFY_RETRY_DELAY_MS));
             continue;
         }
-        // os_mbuf allocated successfully; reset nomem counter
         nomem_fail_count = 0;
-        // Call the underlying send API. BLE_HS_ENOMEM means the stack is still out of memory;
-        // wait and retry. Any other error is a hard failure.
+
         int rc = ble_gatts_notify_custom(conn_handle, s_ctx->spp_chr_val_handle, txom);
         if (rc == BLE_HS_ENOMEM) {
+            if (got_credit) {
+                notify_credit_give();
+            }
             if (++notify_fail_count > s_ctx->notify_fail_retry_max) {
                 ESP_LOGW(TAG, "Failed to send BLE notification due to insufficient memory after %d retries, data will be dropped", notify_fail_count);
                 return ESP_ERR_NO_MEM;
             }
-            vTaskDelay(pdMS_TO_TICKS(100)); // back off before retrying to avoid hammering the allocator
+            vTaskDelay(pdMS_TO_TICKS(NOTIFY_RETRY_DELAY_MS));
             continue;
         } else if (rc != 0) {
+            if (got_credit) {
+                notify_credit_give();
+            }
             return ESP_FAIL;
         }
-        // Chunk sent successfully; exit retry loop
+        // Queued. Credit is released from BLE_GAP_EVENT_NOTIFY_TX.
         break;
     }
-    // Return success
     return ESP_OK;
 }
 
@@ -1276,7 +1372,7 @@ esp_err_t app_ble_send(uint8_t *data, size_t length) {
         offset += chunk_len;
     }
 
-    ESP_LOGI(TAG, "Data sent to BLE central successfully");
+    ESP_LOGD(TAG, "Data sent to BLE central successfully");
     return ESP_OK;
 }
 
